@@ -1,0 +1,15 @@
+{
+  "include": ["."],
+  "exclude": ["**/__pycache__", "**/.*"],
+  "reportMissingImports": "warning",
+  "reportMissingTypeStubs": "none",
+  "reportUnknownMemberType": "none",
+  "reportUnknownArgumentType": "none",
+  "reportUnknownVariableType": "none",
+  "reportUnknownParameterType": "none",
+  "reportMissingParameterType": "none",
+  "reportUnnecessaryIsInstance": "none",
+  "reportPrivateUsage": "none",
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "basic"
+}

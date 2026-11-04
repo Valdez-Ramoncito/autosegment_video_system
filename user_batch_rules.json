@@ -1,0 +1,73 @@
+[
+  {
+    "name": "Audio on, Sub Off",
+    "disable": [
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      },
+      {
+        "type": "subtitle",
+        "codec": "ass",
+        "language": "",
+        "title": ""
+      }
+    ]
+  }
+]
