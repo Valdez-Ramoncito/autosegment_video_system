@@ -4,10 +4,20 @@ from pathlib import Path
 from typing import List, Optional, Set
 import threading
 
-from config import DEFAULT_INTERVAL, OUTPUT_PREFIX
+from config import (
+    DEFAULT_INTERVAL,
+    OUTPUT_PREFIX,
+    COLOR_BG,
+    COLOR_SURFACE,
+    COLOR_ACCENT,
+    COLOR_TEXT,
+    COLOR_TEXT_MUTED,
+    COLOR_BORDER,
+)
 from core.video_splitter import split_video
 from core.video_info import get_video_duration
 from core.track_tools import list_tracks
+from core.queue_jobs import JobQueue
 from utils.file_utils import create_session_dir, cleanup_session, get_file_size_mb
 from ui.progress_bar import create_progress_bar
 from ui.preview_player import create_preview_player, clear_preview
@@ -28,77 +38,85 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.disabled_tracks: dict = {}
         self._preview_lock = asyncio.Lock()
         self._processing = False
+        self._load_gen = 0
         self._active_source: Optional[Path] = None
+        self.job_queue = JobQueue()
 
         self.file_picker = ft.FilePicker()
         self.save_picker = ft.FilePicker()
 
-        self.interval_field = ft.TextField(label="Interval (seconds)", width=150)
+        self.interval_field = ft.TextField(label="Interval (s)", width=100, text_size=12)
         self.interval_field.value = str(DEFAULT_INTERVAL)
         self.interval_field.keyboard_type = ft.KeyboardType.NUMBER
         self.interval_field.on_change = self._on_interval_change
 
-        self.interval_minutes_label = ft.Text("= 0.50 min", size=12, color="#666666")
+        self.interval_minutes_label = ft.Text("= 0.50 min", size=11, color=COLOR_TEXT_MUTED)
 
-        self.start_offset_field = ft.TextField(label="Start offset (s)", width=130)
+        self.start_offset_field = ft.TextField(label="Start (s)", width=90, text_size=12)
         self.start_offset_field.value = "0"
         self.start_offset_field.keyboard_type = ft.KeyboardType.NUMBER
 
-        self.end_offset_field = ft.TextField(label="End offset (s)", width=130)
+        self.end_offset_field = ft.TextField(label="End (s)", width=90, text_size=12)
         self.end_offset_field.value = "0"
         self.end_offset_field.keyboard_type = ft.KeyboardType.NUMBER
 
-        self.prefix_field = ft.TextField(label="Clip name prefix", width=140)
+        self.prefix_field = ft.TextField(label="Prefix", width=110, text_size=12)
         self.prefix_field.value = OUTPUT_PREFIX.rstrip("_")
 
-        self.preset_dropdown = ft.Dropdown(label="Preset", width=180)
+        self.preset_dropdown = ft.Dropdown(label="Preset", width=140, text_size=12)
         self.preset_dropdown.options = []
 
         self.apply_preset_btn = ft.Button()
-        self.apply_preset_btn.content = "Apply Preset"
+        self.apply_preset_btn.content = "Apply"
         self.apply_preset_btn.on_click = self._on_apply_preset
 
         self.save_preset_btn = ft.Button()
-        self.save_preset_btn.content = "Save as Preset"
+        self.save_preset_btn.content = "Save Preset"
         self.save_preset_btn.on_click = self._on_save_preset
 
-        self.preset_name_field = ft.TextField(label="New preset name", width=160)
+        self.preset_name_field = ft.TextField(label="New preset name", width=130, text_size=12)
         self.preset_name_field.value = ""
 
-        self.trim_start_field = ft.TextField(label="Trim start (s)", width=120)
+        self.trim_start_field = ft.TextField(label="Trim start (s)", width=100, text_size=12)
         self.trim_start_field.value = "0"
         self.trim_start_field.keyboard_type = ft.KeyboardType.NUMBER
 
-        self.trim_duration_field = ft.TextField(label="Trim duration (s)", width=130)
+        self.trim_duration_field = ft.TextField(label="Trim duration (s)", width=110, text_size=12)
         self.trim_duration_field.value = ""
         self.trim_duration_field.keyboard_type = ft.KeyboardType.NUMBER
 
         self.video_label = ft.Text(
             "No video selected",
-            size=13,
-            color="#666666",
+            size=11,
+            color=COLOR_TEXT_MUTED,
             overflow=ft.TextOverflow.ELLIPSIS,
-            max_lines=1,
+            max_lines=2,
             expand=True
         )
-        self.status_text = ft.Text("", size=12, color="#444444")
+        self.status_text = ft.Text("", size=11, color=COLOR_TEXT_MUTED)
 
         self.progress = create_progress_bar()
         self.preview = create_preview_player()
         self.preview_container = ft.Container(
             content=self.preview,
-            border=ft.Border.all(1, "#dddddd"),
+            border=ft.Border.all(1, COLOR_BORDER),
             border_radius=6,
-            padding=4
+            padding=4,
+            bgcolor=COLOR_SURFACE
         )
         self.clip_list_view = create_clip_list(self._on_clip_selected)
 
         self.clip_info_text = ft.Text(
             "Select a clip to see details",
-            size=12,
-            color="#666666"
+            size=11,
+            color=COLOR_TEXT_MUTED
         )
-        self.track_dropdown = ft.Dropdown(label="Track", width=280)
+        self.track_dropdown = ft.Dropdown(
+            label="Track",
+            width=240,
+            text_size=12,
+            on_select=self._on_track_dropdown_change
+        )
         self.track_dropdown.options = []
 
         self.extract_track_btn = ft.Button()
@@ -107,30 +125,29 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.extract_track_btn.on_click = self._on_extract_track
         self.extract_track_btn.disabled = True
 
-        self.toggle_track_btn = ft.Button()
-        self.toggle_track_btn.content = "Toggle Off/On"
-        self.toggle_track_btn.icon = ft.Icons.TOGGLE_ON
-        self.toggle_track_btn.on_click = self._on_toggle_track
-        self.toggle_track_btn.disabled = True
+        self.track_clip_switch = ft.Switch(
+            label="Track for this clip",
+            value=True,
+            on_change=self._on_track_clip_switch
+        )
+        self.track_clip_switch.disabled = True
 
         self.apply_tracks_all_btn = ft.Button()
         self.apply_tracks_all_btn.content = "Apply to all clips"
         self.apply_tracks_all_btn.on_click = self._on_apply_tracks_all
 
-        self.reset_tracks_btn = ft.Button()
-        self.reset_tracks_btn.content = "Enable all tracks"
-        self.reset_tracks_btn.on_click = self._on_reset_tracks
-
-        self.disable_all_tracks_btn = ft.Button()
-        self.disable_all_tracks_btn.content = "Disable all tracks"
-        self.disable_all_tracks_btn.on_click = self._on_disable_all_tracks
+        self.track_all_switch = ft.Switch(
+            label="Track for all clips",
+            value=True,
+            on_change=self._on_track_all_switch
+        )
 
         self.load_source_btn = ft.Button()
         self.load_source_btn.content = "Load original video"
         self.load_source_btn.icon = ft.Icons.VIDEO_FILE
         self.load_source_btn.on_click = self._on_load_source
 
-        self.rule_dropdown = ft.Dropdown(label="Track export rule", width=220)
+        self.rule_dropdown = ft.Dropdown(label="Track export rule", width=200, text_size=12)
         self.rule_dropdown.options = []
 
         self.apply_rule_btn = ft.Button()
@@ -141,7 +158,7 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.apply_rule_all_btn.content = "Apply Rule to All"
         self.apply_rule_all_btn.on_click = self._on_apply_rule_all
 
-        self.rule_name_field = ft.TextField(label="New rule name", width=160)
+        self.rule_name_field = ft.TextField(label="New rule name", width=140, text_size=12)
         self.rule_name_field.value = ""
 
         self.save_rule_btn = ft.Button()
@@ -174,7 +191,7 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.export_editor_btn.on_click = self._on_export_editor
         self.export_editor_btn.disabled = True
 
-        self.export_format_dropdown = ft.Dropdown(label="Export format", width=120)
+        self.export_format_dropdown = ft.Dropdown(label="Export format", width=110, text_size=12)
         opt_mkv = ft.dropdown.Option()
         opt_mkv.key = "mkv"
         opt_mkv.text = "MKV"
@@ -187,10 +204,49 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         opt_webm = ft.dropdown.Option()
         opt_webm.key = "webm"
         opt_webm.text = "WebM"
-        self.export_format_dropdown.options = [opt_mkv, opt_mp4, opt_mov, opt_webm]
+        opt_avi = ft.dropdown.Option()
+        opt_avi.key = "avi"
+        opt_avi.text = "AVI"
+        opt_m4v = ft.dropdown.Option()
+        opt_m4v.key = "m4v"
+        opt_m4v.text = "M4V"
+        opt_ts = ft.dropdown.Option()
+        opt_ts.key = "ts"
+        opt_ts.text = "MPEG-TS"
+        opt_flv = ft.dropdown.Option()
+        opt_flv.key = "flv"
+        opt_flv.text = "FLV"
+        self.export_format_dropdown.options = [opt_mkv, opt_mp4, opt_mov, opt_webm, opt_avi, opt_m4v, opt_ts, opt_flv]
         self.export_format_dropdown.value = "mkv"
 
-        self.export_quality_dropdown = ft.Dropdown(label="Export quality", width=200)
+        self.burn_subs_check = ft.Checkbox(label="Burn subs into MP4/MOV/etc", value=False)
+
+        self.send_editor_btn = ft.Button()
+        self.send_editor_btn.content = "Send to Editor"
+        self.send_editor_btn.icon = ft.Icons.OPEN_IN_NEW
+        self.send_editor_btn.on_click = self._on_send_to_editor
+        self.send_editor_btn.disabled = True
+
+        self.editor_dropdown = ft.Dropdown(label="Open editor", width=170, text_size=12)
+        self.editor_dropdown.options = []
+
+        self.add_queue_btn = ft.Button()
+        self.add_queue_btn.content = "Add to Queue"
+        self.add_queue_btn.icon = ft.Icons.PLAYLIST_ADD
+        self.add_queue_btn.on_click = self._on_add_to_queue
+
+        self.process_queue_btn = ft.Button()
+        self.process_queue_btn.content = "Process Queue"
+        self.process_queue_btn.icon = ft.Icons.QUEUE_PLAY_NEXT
+        self.process_queue_btn.on_click = self._on_process_queue
+
+        self.clear_queue_btn = ft.Button()
+        self.clear_queue_btn.content = "Clear Queue"
+        self.clear_queue_btn.on_click = self._on_clear_queue
+
+        self.queue_status = ft.Text("Queue: empty", size=11, color=COLOR_TEXT_MUTED)
+
+        self.export_quality_dropdown = ft.Dropdown(label="Export quality", width=160, text_size=12)
         q_copy = ft.dropdown.Option()
         q_copy.key = "copy"
         q_copy.text = "Copy (fast)"
@@ -257,171 +313,418 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.load_project_btn.icon = ft.Icons.FOLDER_OPEN
         self.load_project_btn.on_click = self._on_load_project
 
+        self._apply_button_styles()
+
         self.page.on_close = self._on_app_close
         self._on_interval_change(None)
         self._refresh_preset_dropdown()
         self._refresh_rule_dropdown()
 
+    def _style_primary(self, btn: ft.Button) -> None:
+        btn.bgcolor = COLOR_ACCENT
+        btn.color = COLOR_TEXT
+        btn.style = ft.ButtonStyle(
+            text_style=ft.TextStyle(size=12),
+            padding=8,
+        )
+
+    def _style_secondary(self, btn: ft.Button) -> None:
+        btn.bgcolor = COLOR_SURFACE
+        btn.color = COLOR_TEXT
+        btn.style = ft.ButtonStyle(
+            text_style=ft.TextStyle(size=12),
+            padding=8,
+        )
+
+    def _apply_button_styles(self) -> None:
+        primary = [
+            self.select_btn,
+            self.process_btn,
+            self.download_clip_btn,
+            self.download_batch_btn,
+            self.export_editor_btn,
+            self.send_editor_btn,
+            self.process_queue_btn,
+        ]
+        secondary = [
+            self.apply_preset_btn,
+            self.save_preset_btn,
+            self.save_project_btn,
+            self.load_project_btn,
+            self.extract_track_btn,
+            self.apply_tracks_all_btn,
+            self.load_source_btn,
+            self.apply_rule_btn,
+            self.apply_rule_all_btn,
+            self.save_rule_btn,
+            self.add_queue_btn,
+            self.clear_queue_btn,
+            self.delete_btn,
+            self.undo_btn,
+            self.move_up_btn,
+            self.move_down_btn,
+            self.merge_btn,
+            self.trim_btn,
+        ]
+        for btn in primary:
+            self._style_primary(btn)
+        for btn in secondary:
+            self._style_secondary(btn)
+
     def build(self) -> ft.Control:
-        controls_row = ft.Row(
+        source_split_section = ft.Column(
             [
-                self.interval_field,
-                self.interval_minutes_label,
-                self.start_offset_field,
-                self.end_offset_field,
-                self.prefix_field,
-                self.process_btn
-            ],
-            spacing=10,
-            wrap=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER
-        )
-
-        preset_row = ft.Row(
-            [
-                self.preset_dropdown,
-                self.apply_preset_btn,
-                self.preset_name_field,
-                self.save_preset_btn
-            ],
-            spacing=10,
-            wrap=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER
-        )
-
-        action_row = ft.Row(
-            [
-                self.download_clip_btn,
-                self.download_batch_btn,
-                self.export_editor_btn,
-                self.delete_btn,
-                self.undo_btn
-            ],
-            spacing=10,
-            wrap=True
-        )
-
-        export_opts_row = ft.Row(
-            [
-                self.export_format_dropdown,
-                self.export_quality_dropdown
-            ],
-            spacing=10,
-            wrap=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER
-        )
-
-        reorder_row = ft.Row(
-            [
-                self.move_up_btn,
-                self.move_down_btn,
-                self.merge_btn
-            ],
-            spacing=10,
-            wrap=True
-        )
-
-        trim_row = ft.Row(
-            [
-                self.trim_start_field,
-                self.trim_duration_field,
-                self.trim_btn
-            ],
-            spacing=10,
-            wrap=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER
-        )
-
-        left_panel = ft.Column(
-            [
-                ft.Text("Source Video", size=14, weight=ft.FontWeight.W_600),
+                ft.Text("Source & Split", size=13, weight=ft.FontWeight.W_600, color=COLOR_TEXT),
+                ft.Text("Video", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
                 ft.Row(
-                    [self.select_btn, self.video_label],
-                    spacing=12,
+                    [self.select_btn],
+                    spacing=8,
+                    wrap=True
+                ),
+                self.video_label,
+                ft.Row(
+                    [self.save_project_btn, self.load_project_btn],
+                    spacing=8,
+                    wrap=True
+                ),
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Timing", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                ft.Row(
+                    [
+                        self.interval_field,
+                        self.interval_minutes_label,
+                        self.start_offset_field,
+                        self.end_offset_field,
+                    ],
+                    spacing=8,
+                    wrap=True,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER
                 ),
                 ft.Row(
-                    [self.save_project_btn, self.load_project_btn],
-                    spacing=10,
-                    wrap=True
+                    [self.prefix_field, self.process_btn],
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
                 ),
-                ft.Divider(height=10),
-                ft.Text("Split Settings", size=14, weight=ft.FontWeight.W_600),
-                controls_row,
-                preset_row,
                 self.progress,
                 self.status_text,
-                ft.Divider(height=10),
-                ft.Text("Generated Clips (check to include in batch)", size=14, weight=ft.FontWeight.W_600),
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Presets", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                ft.Row(
+                    [self.preset_dropdown, self.apply_preset_btn],
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+                ft.Row(
+                    [self.preset_name_field, self.save_preset_btn],
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+            ],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True
+        )
+
+        preview_section = ft.Column(
+            [
+                ft.Text("Preview", size=13, weight=ft.FontWeight.W_600, color=COLOR_TEXT),
+                self.preview_container,
+            ],
+            spacing=6,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            expand=True
+        )
+
+        self.close_clip_info_btn = ft.IconButton(
+            icon=ft.Icons.CLOSE,
+            icon_size=16,
+            icon_color=COLOR_TEXT_MUTED,
+            tooltip="Hide clip info",
+            on_click=self._on_close_clip_info
+        )
+        self.close_clip_settings_btn = ft.IconButton(
+            icon=ft.Icons.CLOSE,
+            icon_size=16,
+            icon_color=COLOR_TEXT_MUTED,
+            tooltip="Hide clip settings",
+            on_click=self._on_close_clip_settings
+        )
+
+        clip_info_section = ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.Text("Clip Info", size=13, weight=ft.FontWeight.W_600, color=COLOR_TEXT),
+                        self.load_source_btn,
+                        ft.Container(expand=True),
+                        self.close_clip_info_btn,
+                    ],
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+                self.clip_info_text,
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Tracks", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                self.track_dropdown,
+                self.track_clip_switch,
+                ft.Row(
+                    [self.extract_track_btn],
+                    spacing=8,
+                    wrap=True
+                ),
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Batch tracks", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                self.track_all_switch,
+                ft.Row(
+                    [self.apply_tracks_all_btn],
+                    spacing=8,
+                    wrap=True
+                ),
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Track export rules", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                self.rule_dropdown,
+                ft.Row(
+                    [self.apply_rule_btn, self.apply_rule_all_btn],
+                    spacing=8,
+                    wrap=True
+                ),
+                ft.Row(
+                    [self.rule_name_field, self.save_rule_btn],
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+            ],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True
+        )
+
+        clips_section = ft.Column(
+            [
+                ft.Text(
+                    "Generated Clips (check to include in batch)",
+                    size=13,
+                    weight=ft.FontWeight.W_600,
+                    color=COLOR_TEXT
+                ),
                 ft.Container(
                     content=self.clip_list_view,
-                    border=ft.Border.all(1, "#dddddd"),
+                    border=ft.Border.all(1, COLOR_BORDER),
                     border_radius=6,
                     height=200,
-                    expand=False
+                    expand=True,
+                    bgcolor=COLOR_SURFACE
                 ),
-                action_row,
-                export_opts_row,
-                reorder_row,
-                ft.Text("Trim selected clip", size=13, weight=ft.FontWeight.W_500),
-                trim_row
             ],
             spacing=6,
             expand=True
         )
-        left_panel.scroll = ft.ScrollMode.AUTO
 
-        right_panel = ft.Column(spacing=6)
-        right_panel.scroll = ft.ScrollMode.AUTO
-        right_panel.controls = [
-            ft.Text("Preview", size=14, weight=ft.FontWeight.W_600),
-            self.preview_container,
-            ft.Divider(height=10),
-            ft.Text("Clip Info", size=14, weight=ft.FontWeight.W_600),
-            self.clip_info_text,
-            self.track_dropdown,
-            ft.Row(
-                [self.extract_track_btn, self.toggle_track_btn],
-                spacing=8,
-                wrap=True
-            ),
-            ft.Row(
-                [
-                    self.apply_tracks_all_btn,
-                    self.reset_tracks_btn,
-                    self.disable_all_tracks_btn,
-                    self.load_source_btn
-                ],
-                spacing=8,
-                wrap=True
-            ),
-            ft.Text("Track export rules", size=13, weight=ft.FontWeight.W_500),
-            self.rule_dropdown,
-            ft.Row(
-                [self.apply_rule_btn, self.apply_rule_all_btn],
-                spacing=8,
-                wrap=True
-            ),
-            ft.Row(
-                [self.rule_name_field, self.save_rule_btn],
-                spacing=8,
-                wrap=True,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER
-            )
+        clip_settings_section = ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.Text("Clip Settings", size=13, weight=ft.FontWeight.W_600, color=COLOR_TEXT, expand=True),
+                        self.close_clip_settings_btn,
+                    ],
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+                ft.Text("Export", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                ft.Row(
+                    [
+                        self.download_clip_btn,
+                        self.download_batch_btn,
+                        self.export_editor_btn,
+                    ],
+                    spacing=8,
+                    wrap=True
+                ),
+                ft.Row(
+                    [
+                        self.export_format_dropdown,
+                        self.export_quality_dropdown,
+                        self.burn_subs_check,
+                    ],
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Editor", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                ft.Row(
+                    [self.editor_dropdown, self.send_editor_btn],
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Queue", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                ft.Row(
+                    [
+                        self.add_queue_btn,
+                        self.process_queue_btn,
+                        self.clear_queue_btn,
+                    ],
+                    spacing=8,
+                    wrap=True
+                ),
+                self.queue_status,
+                ft.Divider(height=10, color=COLOR_BORDER),
+                ft.Text("Order & edit", size=11, weight=ft.FontWeight.W_500, color=COLOR_TEXT_MUTED),
+                ft.Row(
+                    [
+                        self.move_up_btn,
+                        self.move_down_btn,
+                        self.merge_btn,
+                        self.delete_btn,
+                        self.undo_btn,
+                    ],
+                    spacing=8,
+                    wrap=True
+                ),
+                ft.Row(
+                    [
+                        self.trim_start_field,
+                        self.trim_duration_field,
+                        self.trim_btn,
+                    ],
+                    spacing=8,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
+                ),
+            ],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True
+        )
+
+        samples_dir = Path(__file__).resolve().parent.parent / "samples"
+        sample_files = [
+            ("intro template", samples_dir / "intro template.mp4"),
+            ("outro template", samples_dir / "outro template.mp4"),
+            ("intro&outro template", samples_dir / "intro&outro template.mp4"),
+            ("landscape", samples_dir / "30 min - 4K Drone Aerial Footage - Relax Video with Soothing Music - Charming Ukrainian Rivers.mp4"),
+            ("relaxing apex", samples_dir / "apex-but-it-s-relaxing-4k-ytmp4.savetube.vip.mp4")
         ]
+        sample_tiles = []
+        for label, path in sample_files:
+            if not path.exists():
+                continue
+
+            async def _click(e, p=path):
+                await self._on_sample_video(p)
+
+            sample_tiles.append(
+                ft.ListTile(
+                    title=ft.Text(label, size=12, color=COLOR_TEXT),
+                    leading=ft.Icon(ft.Icons.MOVIE_OUTLINED, color=COLOR_ACCENT, size=18),
+                    dense=True,
+                    on_click=_click,
+                )
+            )
+
+        sample_videos_section = ft.Column(
+            [
+                ft.Text("Sample Videos", size=13, weight=ft.FontWeight.W_600, color=COLOR_TEXT),
+                ft.Text("Click to load a demo clip", size=11, color=COLOR_TEXT_MUTED),
+                ft.Container(
+                    content=ft.Column(sample_tiles, spacing=2),
+                    border=ft.Border.all(1, COLOR_BORDER),
+                    border_radius=6,
+                    bgcolor=COLOR_SURFACE,
+                    padding=4,
+                ),
+            ],
+            spacing=6,
+        )
+
+        self.clips_panel = ft.Container(
+            content=clips_section,
+            visible=False,
+            expand=True,
+            padding=ft.Padding.only(top=12)
+        )
+        self.clip_info_panel = ft.Container(
+            content=clip_info_section,
+            visible=False,
+            expand=True,
+            padding=ft.Padding.only(left=4, bottom=8)
+        )
+        self.clip_settings_panel = ft.Container(
+            content=clip_settings_section,
+            visible=False,
+            expand=True,
+            padding=ft.Padding.only(top=12)
+        )
+        self.left_settings_divider = ft.Divider(height=16, color=COLOR_BORDER, visible=False)
+        self.center_clips_divider = ft.Divider(height=16, color=COLOR_BORDER, visible=False)
+        self.right_samples_divider = ft.Divider(height=16, color=COLOR_BORDER)
+
+        left_column = ft.Column(
+            [
+                source_split_section,
+                self.left_settings_divider,
+                self.clip_settings_panel,
+            ],
+            spacing=12,
+            expand=True
+        )
+
+        center_column = ft.Column(
+            [
+                preview_section,
+                self.center_clips_divider,
+                self.clips_panel,
+            ],
+            spacing=12,
+            expand=True
+        )
+
+        right_column = ft.Column(
+            [
+                self.clip_info_panel,
+                self.right_samples_divider,
+                sample_videos_section,
+            ],
+            spacing=12,
+            expand=True
+        )
 
         return ft.Container(
             content=ft.Row(
                 [
-                    ft.Container(content=left_panel, expand=3, padding=12),
-                    ft.VerticalDivider(width=1),
-                    ft.Container(content=right_panel, expand=2, padding=12)
+                    ft.Container(
+                        content=left_column,
+                        expand=3,
+                        padding=10,
+                        bgcolor=COLOR_BG
+                    ),
+                    ft.VerticalDivider(width=1, color=COLOR_BORDER),
+                    ft.Container(
+                        content=center_column,
+                        expand=4,
+                        padding=10,
+                        bgcolor=COLOR_BG
+                    ),
+                    ft.VerticalDivider(width=1, color=COLOR_BORDER),
+                    ft.Container(
+                        content=right_column,
+                        expand=2,
+                        padding=10,
+                        bgcolor=COLOR_BG
+                    ),
                 ],
                 expand=True,
+                spacing=4,
                 vertical_alignment=ft.CrossAxisAlignment.START
             ),
             expand=True,
-            padding=8
+            padding=8,
+            bgcolor=COLOR_BG
         )
 
     def _on_interval_change(self, e) -> None:
@@ -433,6 +736,56 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
             self.interval_minutes_label.value = "= ?"
         if self.page:
             self.page.update()
+
+    def _update_panel_visibility(self) -> None:
+        has_clips = len(self.clips) > 0
+        has_checked = len(self.selected_set) > 0
+        show_info = (
+            self.clip_info_panel.visible
+            if hasattr(self, "clip_info_panel")
+            else False
+        )
+        if hasattr(self, "clips_panel"):
+            self.clips_panel.visible = has_clips
+            self.center_clips_divider.visible = has_clips
+        if hasattr(self, "clip_settings_panel"):
+            if has_checked:
+                self.clip_settings_panel.visible = True
+                self.left_settings_divider.visible = True
+            elif not has_checked and self.clip_settings_panel.visible:
+                pass
+        if self.page:
+            self.page.update()
+
+    def _on_close_clip_info(self, e) -> None:
+        if hasattr(self, "clip_info_panel"):
+            self.clip_info_panel.visible = False
+            self.page.update()
+
+    def _on_close_clip_settings(self, e) -> None:
+        if hasattr(self, "clip_settings_panel"):
+            self.clip_settings_panel.visible = False
+            self.left_settings_divider.visible = False
+            self.page.update()
+
+    def _show_clip_info_panel(self) -> None:
+        if hasattr(self, "clip_info_panel"):
+            self.clip_info_panel.visible = True
+
+    def _show_clip_settings_panel(self) -> None:
+        if hasattr(self, "clip_settings_panel"):
+            self.clip_settings_panel.visible = True
+            self.left_settings_divider.visible = True
+
+    def _hide_secondary_panels(self) -> None:
+        if hasattr(self, "clips_panel"):
+            self.clips_panel.visible = False
+            self.center_clips_divider.visible = False
+        if hasattr(self, "clip_info_panel"):
+            self.clip_info_panel.visible = False
+        if hasattr(self, "clip_settings_panel"):
+            self.clip_settings_panel.visible = False
+            self.left_settings_divider.visible = False
 
     def _refresh_clip_list(self) -> None:
         populate_clip_list(
@@ -446,12 +799,19 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.delete_btn.disabled = len(self.selected_set) == 0
         self.download_batch_btn.disabled = len(self.selected_set) == 0 and len(self.clips) == 0
         self.export_editor_btn.disabled = len(self.clips) == 0
+        self.send_editor_btn.disabled = len(self.clips) == 0
         self.undo_btn.disabled = len(self.deleted_stack) == 0
         self.merge_btn.disabled = len(self.selected_set) < 2
         has_sel = self.selected_clip is not None and self.selected_clip in self.clips
         self.move_up_btn.disabled = not has_sel
         self.move_down_btn.disabled = not has_sel
         self.trim_btn.disabled = not has_sel
+        if hasattr(self, "clips_panel"):
+            has_clips = len(self.clips) > 0
+            self.clips_panel.visible = has_clips
+            self.center_clips_divider.visible = has_clips
+        if hasattr(self, "clip_settings_panel") and len(self.selected_set) > 0:
+            self._show_clip_settings_panel()
         self.page.update()
 
     def _on_toggle_select(self, clip: Path) -> None:
@@ -462,6 +822,10 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.delete_btn.disabled = len(self.selected_set) == 0
         self.download_batch_btn.disabled = len(self.selected_set) == 0
         self.merge_btn.disabled = len(self.selected_set) < 2
+        if len(self.selected_set) > 0:
+            self._show_clip_settings_panel()
+        else:
+            self._on_close_clip_settings(None)
         self.page.update()
 
     async def _on_select_video(self, e) -> None:
@@ -470,69 +834,98 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
             allowed_extensions=["mp4", "mov", "mkv", "avi", "webm"]
         )
         if files and len(files) > 0 and files[0].path:
-            await clear_preview(self.preview)
-            self.page.update()
-            old_session = self.session_dir
-            self.session_dir = None
-            self.clips = []
-            self.selected_set.clear()
-            self.deleted_stack.clear()
-            self.selected_clip = None
-            self.disabled_tracks = {}
-            self._current_tracks = []
-            self._active_source = None
-            self.download_clip_btn.disabled = True
-            self.download_batch_btn.disabled = True
-            self.export_editor_btn.disabled = True
-            self.delete_btn.disabled = True
-            self.undo_btn.disabled = True
-            self.merge_btn.disabled = True
-            self.move_up_btn.disabled = True
-            self.move_down_btn.disabled = True
-            self.trim_btn.disabled = True
-            self.track_dropdown.options = []
-            self.track_dropdown.value = None
-            self.extract_track_btn.disabled = True
-            self.toggle_track_btn.disabled = True
-            self.clip_info_text.value = "Loading new video..."
-            if old_session:
-                cleanup_session(old_session)
-            self._refresh_clip_list()
-            self.page.update()
-            await asyncio.sleep(0.05)
+            await self._load_video_from_path(Path(files[0].path))
 
-            self.video_path = Path(files[0].path)
-            self.video_label.value = self.video_path.name
-            self.process_btn.disabled = False
-            self._active_source = self.video_path
-            self.select_btn.disabled = True
-            self.progress.visible = True
-            self.progress.value = 0.2
-            self.status_text.value = "Loading video..."
-            self.page.update()
+    async def _on_sample_video(self, path: Path) -> None:
+        if path.exists():
+            await self._load_video_from_path(path)
+
+    async def _load_video_from_path(self, path: Path) -> None:
+        self._load_gen += 1
+        load_id = self._load_gen
+
+        self.select_btn.disabled = True
+        self.progress.visible = True
+        self.progress.value = 0.15
+        self.status_text.value = "Loading video..."
+        self.page.update()
+
+        old_session = self.session_dir
+        self.session_dir = None
+        self.clips = []
+        self.selected_set.clear()
+        self.deleted_stack.clear()
+        self.selected_clip = None
+        self.disabled_tracks = {}
+        self._current_tracks = []
+        self._active_source = None
+        self.download_clip_btn.disabled = True
+        self.download_batch_btn.disabled = True
+        self.export_editor_btn.disabled = True
+        self.delete_btn.disabled = True
+        self.undo_btn.disabled = True
+        self.merge_btn.disabled = True
+        self.move_up_btn.disabled = True
+        self.move_down_btn.disabled = True
+        self.trim_btn.disabled = True
+        self.track_dropdown.options = []
+        self.track_dropdown.value = None
+        self.extract_track_btn.disabled = True
+        self.track_clip_switch.disabled = True
+        self.clip_info_text.value = "Loading new video..."
+        self._hide_secondary_panels()
+        if old_session:
             try:
-                self.progress.value = 0.4
-                self.page.update()
-                self._current_tracks = await asyncio.to_thread(list_tracks, self.video_path)
-                audio = [t for t in self._current_tracks if t["type"] == "audio"]
-                subs = [t for t in self._current_tracks if t["type"] == "subtitle"]
-                self.clip_info_text.value = (
-                    f"ORIGINAL: {self.video_path.name}\n"
-                    f"Audio: {len(audio)} | Subtitles: {len(subs)}\n"
-                    "Process the video to work with clips."
-                )
-                self._refresh_track_labels()
-                self.progress.value = 0.7
-                self.status_text.value = "Loading preview..."
-                self.page.update()
-                await self._load_preview_with_tracks(self.video_path)
-                self.download_clip_btn.disabled = False
-                self.progress.value = 1.0
-                self.status_text.value = "Video loaded."
-            except Exception as ex:
-                self.clip_info_text.value = f"ORIGINAL: {self.video_path.name}\n({ex})"
+                cleanup_session(old_session)
+            except Exception:
+                pass
+        self._refresh_clip_list()
+
+        self.video_path = path
+        self.video_label.value = path.name
+        self.process_btn.disabled = False
+        self._active_source = path
+        self.progress.value = 0.35
+        self.status_text.value = "Reading tracks..."
+        self.page.update()
+
+        try:
+            if load_id != self._load_gen:
+                return
+
+            self._current_tracks = await asyncio.to_thread(list_tracks, path)
+            if load_id != self._load_gen:
+                return
+
+            audio = [t for t in self._current_tracks if t["type"] == "audio"]
+            subs = [t for t in self._current_tracks if t["type"] == "subtitle"]
+            self.clip_info_text.value = (
+                f"ORIGINAL: {path.name}\n"
+                f"Audio: {len(audio)} | Subtitles: {len(subs)}\n"
+                "Process the video to work with clips."
+            )
+            self._refresh_track_labels()
+            self.progress.value = 0.65
+            self.status_text.value = "Loading preview..."
+            self.page.update()
+
+            async with self._preview_lock:
+                if load_id != self._load_gen:
+                    return
+                await self._load_preview_with_tracks(path)
+
+            if load_id != self._load_gen:
+                return
+
+            self.download_clip_btn.disabled = False
+            self.progress.value = 1.0
+            self.status_text.value = "Video loaded."
+        except Exception as ex:
+            if load_id == self._load_gen:
+                self.clip_info_text.value = f"ORIGINAL: {path.name}\n({ex})"
                 self.status_text.value = f"Load error: {str(ex)}"
-            finally:
+        finally:
+            if load_id == self._load_gen:
                 self.select_btn.disabled = False
                 self.progress.visible = False
                 self.page.update()
@@ -542,6 +935,7 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
             self.selected_clip = clip
             self._active_source = clip
             self.download_clip_btn.disabled = False
+            self._show_clip_info_panel()
             try:
                 duration = get_video_duration(clip)
                 size_mb = get_file_size_mb(clip)
@@ -563,7 +957,7 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
                 self.clip_info_text.value = f"Name: {clip.name}\n(Track info unavailable)"
                 self.track_dropdown.options = []
                 self.extract_track_btn.disabled = True
-                self.toggle_track_btn.disabled = True
+                self.track_clip_switch.disabled = True
             self._refresh_clip_list()
 
     def _parse_float(self, field: ft.TextField, default: float = 0.0) -> float:
@@ -649,9 +1043,11 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         if result_holder["error"]:
             self.status_text.value = f"Error: {result_holder['error']}"
             self.clips = []
+            self.selected_set.clear()
         else:
             self.clips = result_holder["clips"]
-            self.selected_set = set(self.clips)
+            self.selected_set.clear()
+            self.selected_clip = None
             if self.video_path:
                 src_disabled = set(self._disabled_for(self.video_path))
                 for clip in self.clips:
@@ -660,9 +1056,6 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
             self.status_text.value = f"Done. {len(self.clips)} clip(s) created."
             self._refresh_clip_list()
             self.page.update()
-            if self.clips:
-                await asyncio.sleep(0.1)
-                await self._on_clip_selected(self.clips[0])
 
         self.progress.visible = False
         self.process_btn.disabled = False

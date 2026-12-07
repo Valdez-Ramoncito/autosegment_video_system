@@ -25,7 +25,8 @@ class TrackHandlers:
     preview: ftv.Video
     track_dropdown: ft.Dropdown
     extract_track_btn: ft.Button
-    toggle_track_btn: ft.Button
+    track_clip_switch: ft.Switch
+    track_all_switch: ft.Switch
     progress: ft.ProgressBar
     status_text: ft.Text
     clip_info_text: ft.Text
@@ -40,6 +41,29 @@ class TrackHandlers:
 
     def _disabled_for(self, path: Path) -> set:
         return track_actions.disabled_for(self.disabled_tracks, path)
+
+    def _set_track_switches(self, clip_on=None, all_on=None) -> None:
+        self._updating_track_switches = True
+        try:
+            if clip_on is not None:
+                self.track_clip_switch.value = clip_on
+            if all_on is not None:
+                self.track_all_switch.value = all_on
+        finally:
+            self._updating_track_switches = False
+
+    def _on_track_dropdown_change(self, e) -> None:
+        source = self._active_source or self.selected_clip or self.video_path
+        if not source or not self.track_dropdown.value:
+            return
+        disabled = self._disabled_for(source)
+        try:
+            idx = int(self.track_dropdown.value)
+            self._set_track_switches(clip_on=(idx not in disabled))
+        except ValueError:
+            self._set_track_switches(clip_on=True)
+        if self.page:
+            self.page.update()
 
     def _refresh_track_labels(self) -> None:
         source = self._active_source
@@ -65,7 +89,15 @@ class TrackHandlers:
         else:
             self.track_dropdown.value = None
         self.extract_track_btn.disabled = len(options) == 0
-        self.toggle_track_btn.disabled = len(options) == 0
+        self.track_clip_switch.disabled = len(options) == 0
+        clip_on = True
+        if options and self.track_dropdown.value:
+            try:
+                idx = int(self.track_dropdown.value)
+                clip_on = idx not in disabled
+            except ValueError:
+                clip_on = True
+        self._set_track_switches(clip_on=clip_on)
         self.page.update()
 
     def _export_with_track_settings(self, source: Path, dest: Path) -> None:
@@ -140,13 +172,16 @@ class TrackHandlers:
                 self.progress.visible = False
                 self.page.update()
 
-    async def _on_toggle_track(self, e) -> None:
+    async def _on_track_clip_switch(self, e) -> None:
+        if getattr(self, "_updating_track_switches", False):
+            return
         source = self._active_source or self.selected_clip or self.video_path
         if not source or not self.track_dropdown.value:
             return
         idx = int(self.track_dropdown.value)
         disabled = self._disabled_for(source)
-        if idx in disabled:
+        want_on = bool(self.track_clip_switch.value)
+        if want_on:
             disabled.discard(idx)
             msg = f"Enabling track #{idx}..."
             done = f"Track #{idx} enabled (preview + download)"
@@ -161,6 +196,14 @@ class TrackHandlers:
             self.status_text.value = done
 
         await self._run_track_action(msg, action)
+
+    async def _on_track_all_switch(self, e) -> None:
+        if getattr(self, "_updating_track_switches", False):
+            return
+        if bool(self.track_all_switch.value):
+            await self._on_reset_tracks(e)
+        else:
+            await self._on_disable_all_tracks(e)
 
     async def _on_apply_tracks_all(self, e) -> None:
         source = self._active_source or self.selected_clip or self.video_path
@@ -192,6 +235,7 @@ class TrackHandlers:
             for clip in self.clips:
                 self.disabled_tracks[self._source_key(clip)] = set()
             self._refresh_track_labels()
+            self._set_track_switches(all_on=True)
             if source:
                 await self._load_preview_with_tracks(source)
             self.status_text.value = "All tracks enabled on source and clips."
@@ -208,10 +252,18 @@ class TrackHandlers:
                 t["index"] for t in self._current_tracks
                 if t["type"] in ("audio", "subtitle")
             }
-            self.disabled_tracks[self._source_key(source)] = set(all_idx)
+            if source:
+                self.disabled_tracks[self._source_key(source)] = set(all_idx)
+            if self.video_path:
+                self.disabled_tracks[self._source_key(self.video_path)] = set(all_idx)
+            for clip in self.clips:
+                self.disabled_tracks[self._source_key(clip)] = set(all_idx)
             self._refresh_track_labels()
+            self._set_track_switches(all_on=False)
             await self._load_preview_with_tracks(source)
-            self.status_text.value = "All audio/subtitle tracks disabled for current item."
+            self.status_text.value = (
+                f"All audio/subtitle tracks disabled on source + {len(self.clips)} clip(s)."
+            )
 
         await self._run_track_action("Disabling all tracks...", action)
 

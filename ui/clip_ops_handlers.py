@@ -11,7 +11,15 @@ from core.video_info import get_video_duration
 from core.zip_packer import pack_clips
 from core.handoff import export_editor_pack
 from core.export_convert import export_clip, format_extension
-from utils.file_utils import create_session_dir
+from core.editor_bridge import (
+    detect_running_editors,
+    open_in_file_manager,
+    copy_paths_to_clipboard,
+    send_paths_help
+)
+from core.queue_jobs import JobQueue
+from core.video_splitter import split_video
+from utils.file_utils import create_session_dir, cleanup_session
 
 
 class ClipOpsHandlers:
@@ -31,6 +39,15 @@ class ClipOpsHandlers:
     export_editor_btn: ft.Button
     export_format_dropdown: ft.Dropdown
     export_quality_dropdown: ft.Dropdown
+    burn_subs_check: ft.Checkbox
+    send_editor_btn: ft.Button
+    editor_dropdown: ft.Dropdown
+    add_queue_btn: ft.Button
+    process_queue_btn: ft.Button
+    clear_queue_btn: ft.Button
+    queue_status: ft.Text
+    job_queue: JobQueue
+    file_picker: ft.FilePicker
     delete_btn: ft.Button
     undo_btn: ft.Button
     move_up_btn: ft.Button
@@ -45,6 +62,9 @@ class ClipOpsHandlers:
     end_offset_field: ft.TextField
     prefix_field: ft.TextField
     disabled_tracks: dict
+    _processing: bool
+    process_btn: ft.Button
+    select_btn: ft.Button
 
     def _refresh_clip_list(self) -> None:
         return
@@ -123,6 +143,16 @@ class ClipOpsHandlers:
             self.progress.visible = False
             self.page.update()
 
+    def _next_trimmed_path(self, source: Path, session_dir: Path) -> Path:
+        stem = source.stem
+        suffix = source.suffix or ".mkv"
+        n = 1
+        while True:
+            dest = session_dir / f"{stem}.{n}(trimmed){suffix}"
+            if not dest.exists():
+                return dest
+            n += 1
+
     async def _on_apply_trim(self, e) -> None:
         if not self.selected_clip or not self.selected_clip.exists():
             self.status_text.value = "Select a clip first."
@@ -140,29 +170,24 @@ class ClipOpsHandlers:
                 return
         if not self.session_dir:
             self.session_dir = create_session_dir()
-        path = await self.save_picker.save_file(
-            dialog_title="Save trimmed clip as",
-            file_name=f"{self.selected_clip.stem}_trim.mkv",
-            allowed_extensions=["mkv", "mp4"]
-        )
-        if not path:
-            return
+        source = self.selected_clip
+        dest = self._next_trimmed_path(source, self.session_dir)
         try:
             self.progress.visible = True
             self.progress.value = 0.3
             self.status_text.value = "Trimming clip..."
-            self.trim_btn.disabled = True
+            self.trim_btn.disabled = False
             self.page.update()
-            dest = Path(path)
-            await asyncio.to_thread(trim_clip, self.selected_clip, dest, start, duration)
+            await asyncio.to_thread(trim_clip, source, dest, start, duration)
+            try:
+                idx = self.clips.index(source)
+                self.clips.insert(idx + 1, dest)
+            except ValueError:
+                self.clips.append(dest)
             self.progress.value = 1.0
             self.status_text.value = f"Trimmed: {dest.name}"
-            sess = self.session_dir
-            if sess and (dest.parent == sess or str(dest).startswith(str(sess))):
-                self.clips.append(dest)
-                self.selected_set.add(dest)
-                self._refresh_clip_list()
-                await self._on_clip_selected(dest)
+            self._refresh_clip_list()
+            await self._on_clip_selected(dest)
         except Exception as ex:
             self.status_text.value = f"Trim error: {str(ex)}"
         finally:
@@ -245,7 +270,7 @@ class ClipOpsHandlers:
                 quality = self.export_quality_dropdown.value or "copy"
                 ext = format_extension(fmt)
                 self.status_text.value = f"Exporting batch as {fmt.upper()} ({quality})..."
-                self.download_batch_btn.disabled = True
+                self.download_batch_btn.disabled = False
                 self.page.update()
                 export_dir = self.session_dir / "_export"
                 if export_dir.exists():
@@ -256,13 +281,15 @@ class ClipOpsHandlers:
                 for i, clip in enumerate(to_pack):
                     dest = export_dir / f"{clip.stem}.{ext}"
                     disabled = self._disabled_for(clip)
+                    burn = bool(self.burn_subs_check.value) if self.burn_subs_check else False
                     await asyncio.to_thread(
                         export_clip,
                         clip,
                         dest,
                         fmt,
                         quality,
-                        set(disabled)
+                        set(disabled),
+                        burn
                     )
                     exported.append(dest)
                     self.progress.value = 0.05 + 0.7 * ((i + 1) / total)
@@ -328,13 +355,15 @@ class ClipOpsHandlers:
         path = await self.save_picker.save_file(
             dialog_title="Save as",
             file_name=f"{source.stem}.{ext}",
-            allowed_extensions=["mp4", "mkv", "mov", "webm"]
+            allowed_extensions=["mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "flv"]
         )
         if path:
             try:
                 self.progress.visible = True
                 self.progress.value = 0.2
-                self.status_text.value = f"Exporting {fmt.upper()} ({quality})..."
+                burn = bool(self.burn_subs_check.value) if self.burn_subs_check else False
+                burn_note = " + burn subs" if burn else ""
+                self.status_text.value = f"Exporting {fmt.upper()} ({quality}{burn_note})..."
                 self.download_clip_btn.disabled = True
                 self.page.update()
                 await asyncio.sleep(0.05)
@@ -342,7 +371,7 @@ class ClipOpsHandlers:
                 self.progress.value = 0.4
                 self.status_text.value = (
                     f"Writing {fmt.upper()}... "
-                    + ("trying fast copy, may encode if needed" if quality == "copy" else "encoding")
+                    + ("trying fast copy, may encode if needed" if quality == "copy" and not burn else "encoding")
                 )
                 self.page.update()
                 await asyncio.to_thread(
@@ -351,14 +380,154 @@ class ClipOpsHandlers:
                     Path(path),
                     fmt,
                     quality,
-                    set(disabled)
+                    set(disabled),
+                    burn
                 )
                 self.progress.value = 1.0
                 extra = f" (excluded {len(disabled)} track(s))" if disabled else ""
-                self.status_text.value = f"Saved: {Path(path).name} [{fmt}/{quality}]{extra}"
+                self.status_text.value = f"Saved: {Path(path).name} [{fmt}/{quality}{burn_note}]{extra}"
             except Exception as ex:
                 self.status_text.value = f"Save error: {str(ex)}"
             finally:
                 self.download_clip_btn.disabled = False
                 self.progress.visible = False
                 self.page.update()
+
+    def _refresh_editor_dropdown(self) -> None:
+        editors = detect_running_editors()
+        options = []
+        for name in editors:
+            opt = ft.dropdown.Option()
+            opt.key = name
+            opt.text = name
+            options.append(opt)
+        if not options:
+            opt = ft.dropdown.Option()
+            opt.key = "Folder only"
+            opt.text = "No editor detected (open folder)"
+            options.append(opt)
+        self.editor_dropdown.options = options
+        self.editor_dropdown.value = options[0].key
+        self.send_editor_btn.disabled = len(self.clips) == 0
+        if self.page:
+            self.page.update()
+
+    def _refresh_queue_status(self) -> None:
+        n = len(self.job_queue.items) if self.job_queue else 0
+        pending = len(self.job_queue.pending()) if self.job_queue else 0
+        self.queue_status.value = f"Queue: {n} item(s), {pending} pending"
+        if self.page:
+            self.page.update()
+
+    async def _on_send_to_editor(self, e) -> None:
+        paths = [c for c in self.clips if c.exists()]
+        if not paths:
+            self.status_text.value = "No clips to send. Process a video first."
+            self.page.update()
+            return
+        self._refresh_editor_dropdown()
+        editor = self.editor_dropdown.value or "Folder only"
+        folder = paths[0].parent
+        try:
+            open_in_file_manager(folder)
+            try:
+                copy_paths_to_clipboard(paths)
+                clip_note = " Paths copied to clipboard."
+            except Exception:
+                clip_note = ""
+            help_text = send_paths_help(editor)
+            self.status_text.value = f"{editor}: folder opened.{clip_note} {help_text}"
+        except Exception as ex:
+            self.status_text.value = f"Send to editor error: {str(ex)}"
+        self.page.update()
+
+    async def _on_add_to_queue(self, e) -> None:
+        files = await self.file_picker.pick_files(
+            allow_multiple=True,
+            allowed_extensions=["mp4", "mov", "mkv", "avi", "webm", "m4v", "ts", "flv"]
+        )
+        if not files:
+            return
+        for f in files:
+            if f.path:
+                self.job_queue.add(Path(f.path))
+        self._refresh_queue_status()
+        self.status_text.value = f"Queue updated: {len(self.job_queue.items)} item(s)."
+        self.page.update()
+
+    def _on_clear_queue(self, e) -> None:
+        if self.job_queue:
+            self.job_queue.clear()
+        self._refresh_queue_status()
+        self.status_text.value = "Queue cleared."
+        self.page.update()
+
+    async def _on_process_queue(self, e) -> None:
+        if self._processing:
+            self.status_text.value = "Already processing."
+            self.page.update()
+            return
+        pending = self.job_queue.pending() if self.job_queue else []
+        if not pending:
+            self.status_text.value = "Queue is empty. Use Add to Queue first."
+            self.page.update()
+            return
+        interval = self._parse_float(self.interval_field, DEFAULT_INTERVAL)
+        start_offset = self._parse_float(self.start_offset_field, 0.0)
+        end_offset = self._parse_float(self.end_offset_field, 0.0)
+        prefix = (self.prefix_field.value or "clip").strip() or "clip"
+        if interval <= 0:
+            self.status_text.value = "Interval must be greater than 0."
+            self.page.update()
+            return
+
+        self._processing = True
+        self.process_btn.disabled = True
+        self.process_queue_btn.disabled = True
+        self.select_btn.disabled = True
+        self.progress.visible = True
+        total_jobs = len(pending)
+        all_clips: List[Path] = []
+
+        old_session = self.session_dir
+        self.session_dir = create_session_dir()
+        if old_session:
+            cleanup_session(old_session)
+
+        for job_i, item in enumerate(pending):
+            self.progress.value = job_i / max(total_jobs, 1)
+            self.status_text.value = f"Queue {job_i + 1}/{total_jobs}: {item.path.name}"
+            self.page.update()
+            self.job_queue.mark(item.path, "running", "Processing")
+            try:
+                def worker(path=item.path, out_dir=self.session_dir):
+                    return split_video(
+                        video_path=path,
+                        output_dir=out_dir,
+                        interval=interval,
+                        start_offset=start_offset,
+                        end_offset=end_offset,
+                        prefix=f"{prefix}_{path.stem}",
+                        progress_callback=None
+                    )
+                clips = await asyncio.to_thread(worker)
+                all_clips.extend(clips)
+                self.job_queue.mark(item.path, "done", "OK", len(clips))
+            except Exception as ex:
+                self.job_queue.mark(item.path, "error", str(ex), 0)
+                self.status_text.value = f"Queue error on {item.path.name}: {ex}"
+
+        self.clips = all_clips
+        self.selected_set.clear()
+        self.selected_clip = None
+        self._refresh_clip_list()
+        self._refresh_queue_status()
+        self.progress.value = 1.0
+        self.status_text.value = f"Queue done. {len(all_clips)} clip(s) total."
+        self.progress.visible = False
+        self.process_btn.disabled = False
+        self.process_queue_btn.disabled = False
+        self.select_btn.disabled = False
+        self._processing = False
+        self.send_editor_btn.disabled = len(all_clips) == 0
+        self.page.update()

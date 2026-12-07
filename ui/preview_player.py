@@ -1,6 +1,9 @@
+import asyncio
+from pathlib import Path
+
 import flet as ft
 import flet_video as ftv
-from pathlib import Path
+
 
 def create_preview_player() -> ftv.Video:
     player = ftv.Video(
@@ -10,33 +13,39 @@ def create_preview_player() -> ftv.Video:
         volume=100,
         filter_quality=ft.FilterQuality.HIGH,
         width=480,
-        height=270
+        height=270,
     )
     player.expand = False
     return player
 
+
 async def clear_preview(player: ftv.Video) -> None:
+    if player is None:
+        return
     try:
         player.playlist = []
-        await player.pause()
     except Exception:
-        try:
-            player.playlist = []
-        except Exception:
-            pass
+        pass
+
 
 async def load_clip(player: ftv.Video, clip_path: Path) -> None:
+    if player is None:
+        return
     if not clip_path or not clip_path.exists():
         await clear_preview(player)
         return
+
     path_str = str(clip_path)
     try:
-        player.playlist = []
-        await player.pause()
+        player.playlist = [ftv.VideoMedia(path_str)]
     except Exception:
-        pass
-    player.playlist = [ftv.VideoMedia(path_str)]
+        return
+
     try:
-        await player.play()
+        await asyncio.wait_for(player.play(), timeout=2.0)
     except Exception:
-        pass
+        try:
+            player.autoplay = True
+            player.playlist = [ftv.VideoMedia(path_str)]
+        except Exception:
+            pass

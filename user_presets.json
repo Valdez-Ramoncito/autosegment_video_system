@@ -5,5 +5,12 @@
     "start_offset": 300.0,
     "end_offset": 300.0,
     "prefix": "lecture"
+  },
+  {
+    "name": "EJ the Great",
+    "interval": 60.0,
+    "start_offset": 0.0,
+    "end_offset": 0.0,
+    "prefix": "clip"
   }
 ]

@@ -5,6 +5,7 @@ from typing import Any, Callable, Coroutine, List, Optional, Set, Union
 
 from utils.file_utils import get_file_size_mb
 from core.video_info import get_video_duration
+from config import COLOR_ACCENT, COLOR_TEXT, COLOR_TEXT_MUTED
 
 OnSelect = Callable[[Path], Union[None, Coroutine[Any, Any, None]]]
 
@@ -51,11 +52,11 @@ def populate_clip_list(
         leading = ft.Checkbox(
             value=is_checked,
             on_change=handle_check
-        ) if on_toggle_select else ft.Icon(ft.Icons.MOVIE_OUTLINED, color="#1a1a2e")
+        ) if on_toggle_select else ft.Icon(ft.Icons.MOVIE_OUTLINED, color=COLOR_ACCENT)
 
         tile = ft.ListTile(
-            title=ft.Text(clip.name, size=13, weight=ft.FontWeight.W_500),
-            subtitle=ft.Text(subtitle, size=11, color="#666666"),
+            title=ft.Text(clip.name, size=13, weight=ft.FontWeight.W_500, color=COLOR_TEXT),
+            subtitle=ft.Text(subtitle, size=11, color=COLOR_TEXT_MUTED),
             leading=leading,
             selected=is_selected,
             on_click=handle_click,
