@@ -168,10 +168,16 @@ class ClipOpsHandlers:
                 self.status_text.value = "Enter a valid trim duration."
                 self.page.update()
                 return
-        if not self.session_dir:
-            self.session_dir = create_session_dir()
         source = self.selected_clip
-        dest = self._next_trimmed_path(source, self.session_dir)
+        group = self._group_for_clip(source) if hasattr(self, "_group_for_clip") else None
+        session_dir = None
+        if group and group.get("session_dir"):
+            session_dir = group["session_dir"]
+        if not session_dir:
+            if not self.session_dir:
+                self.session_dir = create_session_dir()
+            session_dir = self.session_dir
+        dest = self._next_trimmed_path(source, session_dir)
         try:
             self.progress.visible = True
             self.progress.value = 0.3
@@ -179,11 +185,16 @@ class ClipOpsHandlers:
             self.trim_btn.disabled = False
             self.page.update()
             await asyncio.to_thread(trim_clip, source, dest, start, duration)
-            try:
-                idx = self.clips.index(source)
-                self.clips.insert(idx + 1, dest)
-            except ValueError:
-                self.clips.append(dest)
+            group = self._group_for_clip(source) if hasattr(self, "_group_for_clip") else None
+            if group and source in group.get("clips", []):
+                idx = group["clips"].index(source)
+                group["clips"].insert(idx + 1, dest)
+            else:
+                try:
+                    idx = self.clips.index(source)
+                    self.clips.insert(idx + 1, dest)
+                except ValueError:
+                    self.clips.append(dest)
             self.progress.value = 1.0
             self.status_text.value = f"Trimmed: {dest.name}"
             self._refresh_clip_list()
@@ -317,14 +328,19 @@ class ClipOpsHandlers:
         if not self.selected_set:
             return
         for clip in list(self.selected_set):
+            group = self._group_for_clip(clip) if hasattr(self, "_group_for_clip") else None
+            if group and clip in group.get("clips", []):
+                group["clips"].remove(clip)
             if clip in self.clips:
                 self.clips.remove(clip)
-                self.deleted_stack.append(clip)
+            self.deleted_stack.append(clip)
             self.selected_set.discard(clip)
             if self.selected_clip == clip:
                 self.selected_clip = None
                 self.download_clip_btn.disabled = True
                 self.clip_info_text.value = "Select a clip to see details"
+        if hasattr(self, "clip_groups"):
+            self.clip_groups = [g for g in self.clip_groups if g.get("clips")]
         self._refresh_clip_list()
         self.status_text.value = f"Deleted. Undo available ({len(self.deleted_stack)})."
         self.page.update()
@@ -336,8 +352,16 @@ class ClipOpsHandlers:
         self.page.update()
         clip = self.deleted_stack.pop()
         if clip not in self.clips:
-            self.clips.append(clip)
-            self.clips.sort(key=lambda p: p.name)
+            placed = False
+            if hasattr(self, "clip_groups"):
+                for g in self.clip_groups:
+                    sd = g.get("session_dir")
+                    if sd and clip.parent == sd:
+                        g["clips"].append(clip)
+                        placed = True
+                        break
+                if not placed and self.clip_groups:
+                    self.clip_groups[-1]["clips"].append(clip)
             self.selected_set.add(clip)
         self._refresh_clip_list()
         self.status_text.value = f"Restored {clip.name}"
@@ -487,20 +511,16 @@ class ClipOpsHandlers:
         self.select_btn.disabled = True
         self.progress.visible = True
         total_jobs = len(pending)
-        all_clips: List[Path] = []
-
-        old_session = self.session_dir
-        self.session_dir = create_session_dir()
-        if old_session:
-            cleanup_session(old_session)
+        added = 0
 
         for job_i, item in enumerate(pending):
             self.progress.value = job_i / max(total_jobs, 1)
             self.status_text.value = f"Queue {job_i + 1}/{total_jobs}: {item.path.name}"
             self.page.update()
             self.job_queue.mark(item.path, "running", "Processing")
+            session_dir = create_session_dir()
             try:
-                def worker(path=item.path, out_dir=self.session_dir):
+                def worker(path=item.path, out_dir=session_dir):
                     return split_video(
                         video_path=path,
                         output_dir=out_dir,
@@ -511,23 +531,30 @@ class ClipOpsHandlers:
                         progress_callback=None
                     )
                 clips = await asyncio.to_thread(worker)
-                all_clips.extend(clips)
+                self._add_clip_group(item.path, session_dir, clips)
+                added += len(clips)
                 self.job_queue.mark(item.path, "done", "OK", len(clips))
             except Exception as ex:
+                try:
+                    cleanup_session(session_dir)
+                except Exception:
+                    pass
                 self.job_queue.mark(item.path, "error", str(ex), 0)
                 self.status_text.value = f"Queue error on {item.path.name}: {ex}"
 
-        self.clips = all_clips
-        self.selected_set.clear()
+        self.selected_set = {c for c in self.selected_set if c in self.clips}
         self.selected_clip = None
         self._refresh_clip_list()
         self._refresh_queue_status()
         self.progress.value = 1.0
-        self.status_text.value = f"Queue done. {len(all_clips)} clip(s) total."
+        self.status_text.value = (
+            f"Queue done. +{added} clip(s). "
+            f"Total {len(self.clips)} across {len(self.clip_groups)} source(s)."
+        )
         self.progress.visible = False
         self.process_btn.disabled = False
         self.process_queue_btn.disabled = False
         self.select_btn.disabled = False
         self._processing = False
-        self.send_editor_btn.disabled = len(all_clips) == 0
+        self.send_editor_btn.disabled = len(self.clips) == 0
         self.page.update()

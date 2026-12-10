@@ -32,6 +32,7 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.video_path: Optional[Path] = None
         self.session_dir: Optional[Path] = None
         self.clips: List[Path] = []
+        self.clip_groups: List[dict] = []
         self.selected_clip: Optional[Path] = None
         self.selected_set: Set[Path] = set()
         self.deleted_stack: List[Path] = []
@@ -787,14 +788,78 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
             self.clip_settings_panel.visible = False
             self.left_settings_divider.visible = False
 
+    def _sync_clips_from_groups(self) -> None:
+        flat: List[Path] = []
+        for g in self.clip_groups:
+            flat.extend(g.get("clips") or [])
+        self.clips = flat
+
+    def _session_dirs(self) -> List[Path]:
+        dirs: List[Path] = []
+        for g in self.clip_groups:
+            sd = g.get("session_dir")
+            if sd and sd not in dirs:
+                dirs.append(sd)
+        if self.session_dir and self.session_dir not in dirs:
+            dirs.append(self.session_dir)
+        return dirs
+
+    def _cleanup_all_sessions(self) -> None:
+        for sd in self._session_dirs():
+            try:
+                cleanup_session(sd)
+            except Exception:
+                pass
+        self.session_dir = None
+
+    def _remove_group_for_source(self, source: Path) -> None:
+        kept = []
+        for g in self.clip_groups:
+            if g.get("source") == source:
+                sd = g.get("session_dir")
+                if sd and sd != self.session_dir:
+                    try:
+                        cleanup_session(sd)
+                    except Exception:
+                        pass
+            else:
+                kept.append(g)
+        self.clip_groups = kept
+
+    def _add_clip_group(self, source: Path, session_dir: Path, clips: List[Path]) -> None:
+        self._remove_group_for_source(source)
+        self.clip_groups.append({
+            "source": source,
+            "session_dir": session_dir,
+            "clips": list(clips),
+            "expanded": True,
+        })
+        self.session_dir = session_dir
+        self._sync_clips_from_groups()
+
+    def _group_for_clip(self, clip: Path) -> Optional[dict]:
+        for g in self.clip_groups:
+            if clip in (g.get("clips") or []):
+                return g
+        return None
+
+    def _on_toggle_group(self, index: int) -> None:
+        if 0 <= index < len(self.clip_groups):
+            g = self.clip_groups[index]
+            g["expanded"] = not bool(g.get("expanded", True))
+            self._refresh_clip_list()
+
     def _refresh_clip_list(self) -> None:
+        self._sync_clips_from_groups()
         populate_clip_list(
             self.clip_list_view,
             self.clips,
             self._on_clip_selected,
             selected=self.selected_clip,
             selected_set=self.selected_set,
-            on_toggle_select=self._on_toggle_select
+            on_toggle_select=self._on_toggle_select,
+            groups=self.clip_groups,
+            on_toggle_group=self._on_toggle_group,
         )
         self.delete_btn.disabled = len(self.selected_set) == 0
         self.download_batch_btn.disabled = len(self.selected_set) == 0 and len(self.clips) == 0
@@ -850,21 +915,12 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.status_text.value = "Loading video..."
         self.page.update()
 
-        old_session = self.session_dir
-        self.session_dir = None
-        self.clips = []
-        self.selected_set.clear()
-        self.deleted_stack.clear()
         self.selected_clip = None
-        self.disabled_tracks = {}
         self._current_tracks = []
         self._active_source = None
         self.download_clip_btn.disabled = True
-        self.download_batch_btn.disabled = True
-        self.export_editor_btn.disabled = True
-        self.delete_btn.disabled = True
-        self.undo_btn.disabled = True
-        self.merge_btn.disabled = True
+        self.delete_btn.disabled = len(self.selected_set) == 0
+        self.merge_btn.disabled = len(self.selected_set) < 2
         self.move_up_btn.disabled = True
         self.move_down_btn.disabled = True
         self.trim_btn.disabled = True
@@ -873,12 +929,8 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         self.extract_track_btn.disabled = True
         self.track_clip_switch.disabled = True
         self.clip_info_text.value = "Loading new video..."
-        self._hide_secondary_panels()
-        if old_session:
-            try:
-                cleanup_session(old_session)
-            except Exception:
-                pass
+        if hasattr(self, "clip_info_panel"):
+            self.clip_info_panel.visible = False
         self._refresh_clip_list()
 
         self.video_path = path
@@ -1001,18 +1053,12 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
         except Exception:
             pass
         self.page.update()
-        old_session = self.session_dir
-        self.session_dir = create_session_dir()
-        self.clips = []
-        self.selected_set.clear()
-        self.deleted_stack.clear()
+        session_dir = create_session_dir()
+        self.session_dir = session_dir
         self.selected_clip = None
-        if old_session:
-            cleanup_session(old_session)
 
         result_holder: dict = {"clips": [], "error": None}
         video_path = self.video_path
-        session_dir = self.session_dir
 
         def worker():
             try:
@@ -1042,18 +1088,23 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
 
         if result_holder["error"]:
             self.status_text.value = f"Error: {result_holder['error']}"
-            self.clips = []
-            self.selected_set.clear()
+            try:
+                cleanup_session(session_dir)
+            except Exception:
+                pass
         else:
-            self.clips = result_holder["clips"]
-            self.selected_set.clear()
-            self.selected_clip = None
-            if self.video_path:
-                src_disabled = set(self._disabled_for(self.video_path))
-                for clip in self.clips:
+            new_clips = result_holder["clips"]
+            if video_path:
+                src_disabled = set(self._disabled_for(video_path))
+                for clip in new_clips:
                     self.disabled_tracks[self._source_key(clip)] = set(src_disabled)
+            self._add_clip_group(video_path, session_dir, new_clips)
+            self.selected_set = {c for c in self.selected_set if c in self.clips}
             self.progress.value = 1.0
-            self.status_text.value = f"Done. {len(self.clips)} clip(s) created."
+            self.status_text.value = (
+                f"Done. {len(new_clips)} clip(s) for {video_path.name}. "
+                f"Total {len(self.clips)} across {len(self.clip_groups)} source(s)."
+            )
             self._refresh_clip_list()
             self.page.update()
 
@@ -1069,9 +1120,6 @@ class MainView(TrackHandlers, ClipOpsHandlers, ProjectHandlers):
             self.preview.playlist = []
         except Exception:
             pass
-        if self.session_dir:
-            try:
-                cleanup_session(self.session_dir)
-            except Exception:
-                pass
-            self.session_dir = None
+        self._cleanup_all_sessions()
+        self.clip_groups = []
+        self.clips = []
